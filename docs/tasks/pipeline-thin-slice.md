@@ -101,6 +101,10 @@ resumes from where it stopped rather than from the beginning.
 
 ## Slice 6 — the consumer writes to ClickHouse — **current**
 
+**Has its own document: `docs/tasks/high/consumer-writes-clickhouse.md`**,
+including the full column mapping, the `clickhouse` crate's API, and the commit
+and batching decisions this slice forces.
+
 Batch the consumed events and insert them.
 
 **Done when:** `SELECT count()` grows while the consumer runs.
@@ -143,6 +147,10 @@ migration. PostHog does exactly this: `CapturedEventHeaders` becomes
 `OwnedHeaders` alongside an untouched `data` field.
 
 ## Slice 7 — one true sentence
+
+**Has its own document: `docs/tasks/high/one-true-sentence.md`**, including the
+four known gaps the sentence has to account for and the three clocks it could
+mean by "the last hour".
 
 A query that says something true about the last hour.
 

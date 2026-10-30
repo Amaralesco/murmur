@@ -27,8 +27,11 @@ Jetstream consumer in Rust: reconnect, backoff, stall detection, archive to
 disk, hourly rotation, verified zstd compression.
 
 Still open from this phase: cursor persistence (the hand-written component,
-untouched), the `serde_json` unwrap on the hot path, graceful shutdown, and a
-retention cap that the docs call for and the code does not implement.
+untouched), graceful shutdown, and a retention cap that the docs call for and
+the code does not implement. The `serde_json` unwrap on the hot path was closed
+on 2026-10-27 — an unparseable event is now logged and skipped, and the archive
+write moved above the parse so the bytes survive. Added since: orphaned archive
+files, `docs/tasks/medium/orphaned-archives.md`.
 
 ## Phase 2 — One event to a query — **current**
 
