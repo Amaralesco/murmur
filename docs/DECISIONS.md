@@ -706,3 +706,55 @@ the producer's `seq` values and text in order, including a `delete` with no
 **Revisit when** slice 6 lands. The commit strategy is the one that becomes
 consequential, and it should be decided there rather than inherited from the
 rdkafka example.
+
+---
+
+## 2026-10-30 — Compression stays inline: the measured trigger has not fired
+
+**Context.** The 2026-09-17 entry chose to run compression inline on the message
+loop rather than in a background task, and deferred `spawn_blocking` "behind a
+measured trigger". The risk it accepted was specific: while compression runs,
+nothing reads the socket, Jetstream's per-connection buffer fills, the server
+disconnects, and — because the cursor is not persisted — reconnect resumes from
+"now" and the stall window is lost permanently.
+
+Until now the only files ever compressed were under 1 MB, so the risk had never
+been exercised at a size that mattered.
+
+**Measured 2026-10-30**, `docs/BENCHMARKS.md`: zstd level 3, which is what
+`Encoder::new(destination, 0)` selects, compresses a real 14,076,395-byte
+archive in **41 ms** and verifies it in **10 ms**. About 340 MB/s. At the
+observed ~2,100 events/min an hourly file is roughly 126 MB, which extrapolates
+to well under a second for compress plus verify.
+
+**Decision. Compression stays inline.** A sub-second stall once an hour is not a
+backpressure risk, and `spawn_blocking` would buy nothing while costing a task
+to own, a handle to track, and an overlap guard — all of which the cut slice 3
+of `compression-sweep.md` had already specified and none of which is needed yet.
+
+**Consequence: ROTATION stays hourly.** The only argument for minutely was that
+it would make each compression stall smaller. With compression at 41 ms per
+14 MB that argument is gone, and minutely would trade 24 files a day for 1,440.
+Hourly is already the struct default, so nothing changes in code;
+`rust/.env` carries the value commented out with the measurement, for the same
+reason the backoff values are commented out — a duplicate of a default in an
+untracked file is how `MAX_DELAY_TIME` went unread for weeks.
+
+**Consequence: the sweep's threading question now has a number.**
+`docs/tasks/medium/orphaned-archives.md` asks whether a sweep runs on the
+message loop. A sweep is N files rather than one, so ten orphaned hourly files
+would be roughly five seconds — the first figure that makes `spawn_blocking`
+arguable rather than hypothetical. It is a decision for that task, now
+informed.
+
+**Corrects an earlier claim.** A ~4 second figure for the same operation was
+asserted on 2026-10-27, read from the gap between the `.zst` appearing and the
+new archive file's mtime. That was wrong — `create_file` runs *before*
+`compress_archive`, so the new file's mtime records when the next event was
+written, not when compression finished. The gap was mostly waiting for an event
+to arrive.
+
+**Revisit when** throughput rises enough that an hourly file is large enough to
+matter — phase 4 replays the corpus at 50-100x, which is exactly that — or if
+the compression level is ever raised. Level 3 is fast; level 19 is not, and the
+level is a one-character change in `Encoder::new`.

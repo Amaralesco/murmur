@@ -111,11 +111,22 @@ running when the next rotation arrives.
   connecting the socket would delay the firehose. The cost is that a sweep at
   rotation inherits rotation's gating — see below — so leftovers linger until
   traffic resumes. Startup, shutdown and a timer are the alternatives.
-- **Whether it runs on the message loop.** `compress_archive` currently does.
-  Measured 2026-10-27: ~4 seconds for a 15 MB file, inline, and the process
-  survived. A sweep is N files, so the stall multiplies. `DECISIONS.md`
-  2026-09-17 deferred `spawn_blocking` "behind a measured trigger" — this is
-  plausibly that trigger, and deciding it here means deciding it once.
+- **Whether it runs on the message loop.** `compress_archive` currently does,
+  and for a single file that is now settled: `DECISIONS.md` 2026-10-30 keeps it
+  inline, because zstd level 3 does **14 MB in 41 ms plus 10 ms to verify**,
+  about 340 MB/s — so an hourly file of ~126 MB stalls the loop for well under
+  a second. (An earlier claim of ~4 seconds in this document was wrong; it read
+  the gap between the `.zst` appearing and the new file's mtime, and
+  `create_file` runs *before* `compress_archive`, so that gap was mostly waiting
+  for an event.)
+
+  A sweep is N files, so the stall multiplies: ten orphaned hourly files is
+  roughly five seconds, which is long enough to fill Jetstream's buffer and, with
+  no persisted cursor, lose the window. That is the first number that makes
+  `spawn_blocking` arguable rather than hypothetical, and it is the reason this
+  decision is still open for a sweep when it is closed for one file. Note the
+  stall is bounded by how much has accumulated, so it is worst exactly when the
+  sweep matters most — after a long outage.
 - **Files outside `readings_dir`.** Two stale `.jsonl` in `rust/data/tmp/` from
   mid-September. The old document's answer was *"outside the archive directory,
   so the sweep never sees them. Move or delete by hand."* Still the answer, or
