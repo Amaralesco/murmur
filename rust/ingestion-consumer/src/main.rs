@@ -16,7 +16,8 @@ async fn consume_and_print(config: &Config) -> anyhow::Result<()> {
         .set("bootstrap.servers", &config.kafka_brokers)
         .set("enable.partition.eof", "false")
         .set("session.timeout.ms", "6000")
-        .set("enable.auto.commit", "true")
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
         .set("auto.offset.reset", "earliest")
         .set_log_level(RDKafkaLogLevel::Debug);
 
@@ -51,7 +52,7 @@ async fn consume_and_print(config: &Config) -> anyhow::Result<()> {
                     m.timestamp()
                 );
                 trace!("{payload}");
-                if let Err(e) = consumer.commit_message(&m, CommitMode::Async) {
+                if let Err(e) = consumer.commit_message(&m, CommitMode::Sync) {
                     warn!("could not commit offset {}: {e}", m.offset());
                 }
             }
