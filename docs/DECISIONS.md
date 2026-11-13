@@ -758,3 +758,91 @@ to arrive.
 matter — phase 4 replays the corpus at 50-100x, which is exactly that — or if
 the compression level is ever raised. Level 3 is fast; level 19 is not, and the
 level is a one-character change in `Encoder::new`.
+
+---
+
+## 2026-11-13 — The consumer commits after the insert, and exits on a failed one
+
+**Context.** Slice 6 makes "handled" mean "written to ClickHouse", which is the
+point the 2026-10-26 entry flagged: as configured, an offset is committable the
+moment `recv()` returns, so a crash between receive and insert loses rows
+permanently. Two decisions were deferred to this slice — commit ordering and
+batching — and they meet in the same lines of code, so they are recorded
+together. Decided before implementation; not yet verified.
+
+**Decision — commit the offset only after the insert succeeds.** A crash before
+the commit redelivers the batch and inserts it twice; the schema absorbs that.
+Turns off both `enable.auto.commit` and `enable.auto.offset.store`, as in
+`posthog/rust/kafka-deduplicator/src/kafka/config.rs:34-35`, and leaves one
+commit path in place of the two the 2026-10-26 entry described.
+
+**Rejected: commit before inserting, or on receive.** A crash loses the rows and
+nothing records that it happened. The deciding argument is observability, not
+preference: a duplicate is two rows with the same `(jetstream_event_at, uri)`
+and can be detected and collapsed; a gap leaves no trace in the table, and no
+query can find an event that was never written. Avoiding consumer-side
+duplicates would not remove the need for deduplication either — Jetstream
+redelivers across every reconnect, and nothing upstream of ClickHouse
+deduplicates: the producer is not idempotent, and a Kafka key is not a unique
+constraint.
+
+**Decision — a failed insert exits the process without committing.** The
+committed offset stays at the last batch that landed, so the restart re-reads the
+failed batch from Kafka and inserts it again. Kafka *is* the retry buffer. The
+pattern is crash-only: once commits only follow successful inserts, "stop and
+start again" is always a correct recovery, and misclassifying an error costs a
+restart, never data.
+
+**Rejected: skip the failed batch and keep going.** Commits are cumulative —
+committing offset N tells Kafka everything before N is done — so committing a
+later batch silently discards the failed one. A 30-second ClickHouse outage at
+~53 events/sec would lose ~1,600 events behind a `warn!`. A dead-letter queue is
+the legitimate form of "set it aside and redo it later", but it is a component in
+its own right and out of scope. Poison *data* is already handled earlier, by
+the parse-and-skip rule of 2026-10-26, so what reaches the insert is either
+ClickHouse being unavailable or a bug in the row struct; neither should be
+skipped.
+
+**Rejected: retry in-process.** Neither the crate's `Insert` nor its `Inserter`
+keeps rows after a failure — `Inserter::force_commit` zeroes `pending` before
+the insert runs (`clickhouse-0.13.3/src/inserter.rs:256-263`) — so a retry loop
+needs its own copy of every batch. Kafka already holds that copy.
+
+**Decision — `CommitMode::Sync`.** Under commit-after-insert a lost commit only
+costs duplicates, so this is visibility, not correctness. `Async` reports only
+a failure to enqueue; the broker's answer goes to a callback nothing provides.
+`Sync` turns a rejected commit into an `Err` that can be logged, for one round
+trip per batch — about every 2 seconds.
+
+**Decision — batch with `Insert`, not `Inserter`.** `Inserter` saves less than it
+appears to: its period is only checked when `commit()` is called
+(`inserter.rs:274-278`), so a quiet stream still needs an external timer, the
+caller still has to detect a flush to know when to commit, and failed rows are
+still dropped. What it saves is a row counter. `Insert` makes the commit point
+unambiguous — `end()` returned `Ok`, commit the batch's last offset — and the
+project's goal is to understand batching, not configure it.
+
+**Decision — flush at 100 rows or 5 seconds, from the environment, with
+defaults.** ClickHouse's guidance is roughly one insert per second at most.
+At ~53 events/sec, 100 rows fills in about 2 seconds — half that ceiling. 5
+seconds sits above the normal fill time, so the size limit drives batching in
+normal running, and the timer only takes over when the stream drops below 20
+events/sec; in that case no row waits more than ~5 seconds to become
+queryable. Tuning values rather than correctness values, so they carry defaults.
+
+**Consequences.**
+- **A crash produces at most one batch of duplicates**, so the row limit is also
+  the bound on a duplicate burst.
+- **Every query must handle duplicates**, with `FINAL` or equivalent.
+  `ReplacingMergeTree` collapses them at merge time, whenever that happens.
+  Slice 7 is the first place this cost is paid.
+- **"Exit" means stopped until a human restarts it.** Nothing restarts the
+  consumer yet. Data is safe in Kafka meanwhile, for the topic's retention —
+  unset in `docker-compose.yml`, so Kafka's default of 7 days.
+- **Ctrl-C on a partial batch** loses nothing for the same reason: the batch was
+  never committed and is redelivered on restart.
+
+**Revisit when** the consumer runs unattended and needs a restart policy, when
+throughput changes enough that 100 rows no longer fills in about 2 seconds
+(phase 4's replay at 50-100x is exactly that), or when a dead-letter queue is
+worth building.
