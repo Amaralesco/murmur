@@ -1,6 +1,6 @@
 # Task — the consumer writes events to ClickHouse
 
-**Status: TODO** (opened 2026-10-27)
+**Status: IMPLEMENTED 2026-12-27, not yet verified on the real stack** (opened 2026-10-27)
 
 Slice 6 of `docs/tasks/pipeline-thin-slice.md`. Slice 7
 (`docs/tasks/high/one-true-sentence.md`) depends on this and is small; the two

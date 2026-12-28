@@ -846,3 +846,25 @@ queryable. Tuning values rather than correctness values, so they carry defaults.
 throughput changes enough that 100 rows no longer fills in about 2 seconds
 (phase 4's replay at 50-100x is exactly that), or when a dead-letter queue is
 worth building.
+
+## 2026-12-27 — Shutdown on SIGINT/SIGTERM, and slice 6 as implemented
+
+**Decision — `ingest` flushes and syncs the live archive, then exits.** Only the
+waits (next frame, connect, backoff sleep) can be interrupted, so a frame being
+handled always reaches both disk and Kafka. The live file is *not* compressed:
+a restart in the same period appends to it, and compressing again would
+overwrite the earlier `.zst`.
+
+**Decision — the consumer flushes its partial batch on shutdown**, then commits.
+Redelivery on restart would also have been safe.
+
+**Decision — the consumer commits the last offset per partition**, not one
+offset per batch. A message that does not parse is skipped with a `warn!` and
+its offset advances with the batch. A `createdAt` that does not parse, or is
+outside `DateTime64`'s range, is stored as NULL.
+
+**Still open.** Cursor persistence (hand-written), so reconnects and restarts
+still lose the outage window. A hard kill or power loss still loses `ingest`'s
+unflushed buffer. The 29-event gap of 2026-10-02: an unflushed buffer on stop was
+reproduced in a test, but it has not been shown to account for all 29 —
+`tasks/medium/graceful-shutdown.md` part 1.

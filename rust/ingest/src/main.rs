@@ -1,6 +1,7 @@
 use ingest::config::{Config, Rotation};
 use ingest::producer::EventProducer;
 use murmur_common::jetstream::JetstreamMessage;
+use murmur_common::shutdown::Shutdown;
 
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -60,13 +61,21 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    let mut shutdown = Shutdown::new().context("could not listen for shutdown signals")?;
+
     // ########## Connection Loop ##########
-    loop {
+    'run: loop {
         if consecutive_failures > 0 {
-            sleep(backoff_delay(&backoff, consecutive_failures)).await
+            tokio::select! {
+                _ = shutdown.recv() => break 'run,
+                _ = sleep(backoff_delay(&backoff, consecutive_failures)) => {}
+            }
         }
 
-        let connection_result = connect(&url).await;
+        let connection_result = tokio::select! {
+            _ = shutdown.recv() => break 'run,
+            result = connect(&url) => result,
+        };
         let mut stream = match connection_result {
             Ok(s) => {
                 connections += 1;
@@ -120,12 +129,16 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
-            match timeout(
-                Duration::from_secs(config.missed_pings_tolerance.get() * 30),
-                stream.next(),
-            )
-            .await
-            {
+            // Only the wait for the next frame can be interrupted. Handling a
+            // frame (disk, then Kafka) always runs to completion.
+            let next_frame = tokio::select! {
+                _ = shutdown.recv() => break 'run,
+                next = timeout(
+                    Duration::from_secs(config.missed_pings_tolerance.get() * 30),
+                    stream.next(),
+                ) => next,
+            };
+            match next_frame {
                 Ok(next_message) => match next_message {
                     Some(Ok(Message::Close(_))) => {
                         warn!("server closed the connection");
@@ -158,6 +171,19 @@ async fn main() -> anyhow::Result<()> {
         // uncapped attempts.
         consecutive_failures += 1
     }
+
+    // Reached only through a shutdown signal. The buffered tail of the archive
+    // exists nowhere else on disk, so a failed flush is an error exit. The file
+    // is left uncompressed: a restart in the same period appends to it.
+    info!("shutting down, flushing {}", archive.full_path.display());
+    let file = archive
+        .writer
+        .into_inner()
+        .map_err(|e| e.into_error())
+        .context("could not flush the live archive")?;
+    file.sync_all().context("could not sync the live archive")?;
+    info!("stopped cleanly");
+    Ok(())
 }
 
 async fn connect(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, Error> {
